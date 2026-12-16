@@ -47,6 +47,7 @@ module "rds" {
   password_wo_version         = var.password_version
 
   multi_az               = var.multi_az
+  create_db_subnet_group = false
   db_subnet_group_name   = var.db_subnet_group_name
   vpc_security_group_ids = [aws_security_group.rds.id]
 
