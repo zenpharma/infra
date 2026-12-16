@@ -89,9 +89,22 @@ jobs:
           TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
           TF_VAR_github_org: ${{ vars.GH_ORG }}
         run: |
+          umask 077
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          set +e
           terraform plan \
             -out=tfplan \
-            -no-color
+            -no-color > "$LOG_FILE" 2>&1
+          RESULT=$?
+          set -e
+          aws s3 cp "$LOG_FILE" "s3://${{ vars.TF_STATE_BUCKET }}/ci-plans/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/plan.log" --sse AES256 --only-show-errors
+          if [ "$RESULT" -ne 0 ]; then
+            echo "Terraform plan failed. Review the private S3 log."
+            exit "$RESULT"
+          fi
+          grep -E "^(Plan:|Apply complete!|Destroy complete!)" "$LOG_FILE" || true
+          echo "Terraform plan completed successfully."
         continue-on-error: true
 
       - name: Check plan status
@@ -149,10 +162,23 @@ jobs:
 
       - name: Terraform Apply
         run: |
+          umask 077
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          set +e
           terraform apply \
             -auto-approve \
             -no-color \
-            tfplan
+            tfplan > "$LOG_FILE" 2>&1
+          RESULT=$?
+          set -e
+          aws s3 cp "$LOG_FILE" "s3://${{ vars.TF_STATE_BUCKET }}/ci-plans/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/apply.log" --sse AES256 --only-show-errors
+          if [ "$RESULT" -ne 0 ]; then
+            echo "Terraform apply failed. Review the private S3 log."
+            exit "$RESULT"
+          fi
+          grep -E "^(Plan:|Apply complete!|Destroy complete!)" "$LOG_FILE" || true
+          echo "Terraform apply completed successfully."
 
       - name: Remove saved plan from S3
         env:
@@ -199,6 +225,19 @@ jobs:
           TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
           TF_VAR_github_org: ${{ vars.GH_ORG }}
         run: |
+          umask 077
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          set +e
           terraform destroy \
             -auto-approve \
-            -no-color
+            -no-color > "$LOG_FILE" 2>&1
+          RESULT=$?
+          set -e
+          aws s3 cp "$LOG_FILE" "s3://${{ vars.TF_STATE_BUCKET }}/ci-plans/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/destroy.log" --sse AES256 --only-show-errors
+          if [ "$RESULT" -ne 0 ]; then
+            echo "Terraform destroy failed. Review the private S3 log."
+            exit "$RESULT"
+          fi
+          grep -E "^(Plan:|Apply complete!|Destroy complete!)" "$LOG_FILE" || true
+          echo "Terraform destroy completed successfully."
