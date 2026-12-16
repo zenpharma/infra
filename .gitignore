@@ -2,7 +2,6 @@
 **/*.tfstate
 **/*.tfstate.*
 **/.terraform/
-**/.terraform.lock.hcl
 
 # Terraform plan output
 *.tfplan
@@ -34,3 +33,5 @@ Thumbs.db
 # IDE
 .idea/
 .vscode/
+# Ignore individual module provider lock files
+modules/**/.terraform.lock.hcl

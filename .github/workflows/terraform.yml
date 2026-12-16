@@ -32,18 +32,23 @@ permissions:
   contents: read
 
 env:
-  TF_VERSION: '1.15.6'
+  TF_VERSION: '1.17.3'
   AWS_REGION: us-east-1
 
-# Prevent parallel runs on the same branch — avoids state conflicts
+# Serialize workflow runs using the same dev Terraform state
 concurrency:
-  group: terraform-${{ github.ref }}
+  group: terraform-dev
   cancel-in-progress: false   # wait, don't cancel — safer for Terraform
 
 jobs:
   # ── Plan ──────────────────────────────────────────────────────────────────
   plan:
     name: Terraform Plan
+    if: |
+      (github.event_name != 'workflow_dispatch' ||
+       github.event.inputs.action != 'destroy') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -71,7 +76,7 @@ jobs:
 
       - name: Terraform Init
         id: init
-        run: terraform init
+        run: terraform init -input=false -lockfile=readonly
 
       - name: Terraform Validate
         id: validate
@@ -79,11 +84,12 @@ jobs:
 
       - name: Terraform Plan
         id: plan
+        env:
+          TF_VAR_db_password: ${{ secrets.DEV_DB_PASSWORD }}
+          TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
+          TF_VAR_github_org: ${{ vars.GH_ORG }}
         run: |
           terraform plan \
-            -var="db_password=${{ secrets.DEV_DB_PASSWORD }}" \
-            -var="jwt_secret=${{ secrets.DEV_JWT_SECRET }}" \
-            -var="github_org=${{ vars.GH_ORG }}" \
             -out=tfplan \
             -no-color
         continue-on-error: true
@@ -92,18 +98,17 @@ jobs:
         if: steps.plan.outcome == 'failure'
         run: exit 1
 
-      - name: Release state lock on failure
-        if: failure() || cancelled()
-        run: |
-          aws s3 rm s3://${{ vars.TF_STATE_BUCKET }}/envs/dev/terraform.tfstate.tflock || true
 
-      - name: Upload plan file
-        if: steps.plan.outcome == 'success'
-        uses: actions/upload-artifact@v6
-        with:
-          name: tfplan
-          path: envs/dev/tfplan
-          retention-days: 1
+      - name: Upload plan to private S3
+        if: |
+          steps.plan.outcome == 'success' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           github.event.inputs.action == 'apply')
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          aws s3 cp tfplan "s3://${TF_STATE_BUCKET}/ci-plans/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/tfplan" --sse AES256 --only-show-errors
 
   # ── Apply ─────────────────────────────────────────────────────────────────
   apply:
@@ -112,7 +117,7 @@ jobs:
     needs: plan
     if: |
       (github.ref == 'refs/heads/main' && github.event_name == 'push') ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+      (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
     environment: dev   # ← pauses here and waits for manual approval
     defaults:
       run:
@@ -134,13 +139,13 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Terraform Init
-        run: terraform init
+        run: terraform init -input=false -lockfile=readonly
 
-      - name: Download plan file
-        uses: actions/download-artifact@v7
-        with:
-          name: tfplan
-          path: envs/dev
+      - name: Download plan from private S3
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          aws s3 cp "s3://${TF_STATE_BUCKET}/ci-plans/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/tfplan" tfplan --only-show-errors
 
       - name: Terraform Apply
         run: |
@@ -149,16 +154,19 @@ jobs:
             -no-color \
             tfplan
 
-      - name: Release state lock on failure
-        if: failure() || cancelled()
+      - name: Remove saved plan from S3
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
         run: |
-          aws s3 rm s3://${{ vars.TF_STATE_BUCKET }}/envs/dev/terraform.tfstate.tflock || true
+          aws s3 rm "s3://${TF_STATE_BUCKET}/ci-plans/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/tfplan" --only-show-errors
+
 
   # ── Destroy ───────────────────────────────────────────────────────────────
   destroy:
     name: Terraform Destroy
     runs-on: ubuntu-latest
     if: |
+      github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' &&
       github.event.inputs.action == 'destroy' &&
       github.event.inputs.confirm_destroy == 'destroy'
@@ -183,18 +191,14 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Terraform Init
-        run: terraform init
+        run: terraform init -input=false -lockfile=readonly
 
       - name: Terraform Destroy
+        env:
+          TF_VAR_db_password: ${{ secrets.DEV_DB_PASSWORD }}
+          TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
+          TF_VAR_github_org: ${{ vars.GH_ORG }}
         run: |
           terraform destroy \
-            -var="db_password=${{ secrets.DEV_DB_PASSWORD }}" \
-            -var="jwt_secret=${{ secrets.DEV_JWT_SECRET }}" \
-            -var="github_org=${{ vars.GH_ORG }}" \
             -auto-approve \
             -no-color
-
-      - name: Release state lock on failure
-        if: failure() || cancelled()
-        run: |
-          aws s3 rm s3://${{ vars.TF_STATE_BUCKET }}/envs/dev/terraform.tfstate.tflock || true
